@@ -1,0 +1,237 @@
+"""simu_diff() must build the CDF R builds, and sample the distribution R samples.
+
+Port of `irw_simu_diff()` (issue #25). Two kinds of check, as in
+`test_simulate.py`:
+
+- **Exact, against R.** The kernel-density step is deterministic given its
+  input, so it is compared number for number with what R printed. The input is
+  RNG-free (normal quantiles at `ppoints()`), so it is the same in both
+  languages without shipping a fixture. To regenerate the reference values:
+
+      x <- c(qnorm(ppoints(500), -1, 0.3), qnorm(ppoints(300), 1.2, 0.5))
+      d <- density(x, n = 10000)
+      cdf <- cumsum(d$y) / sum(d$y)
+      inv <- approxfun(cdf, d$x, ties = "ordered")
+      sprintf("%.17g", c(d$bw, d$x[c(1, 2500, 5000, 7500, 10000)],
+                         d$y[c(1, 2500, 5000, 7500, 10000)], cdf[1],
+                         inv(c(0.001, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 0.999)))))
+
+  The values below are from R 4.4.1. R 4.4.0 changed `density()`'s grid
+  coordinates (`old.coords = FALSE`); the port follows the current behaviour.
+
+- **Distributional.** The random draws are R's distribution, not R's numbers,
+  so they are checked against what the method implies, with tolerances well
+  outside Monte Carlo error at the sample sizes used.
+
+No network: every test passes its own difficulty pool.
+"""
+
+from statistics import NormalDist
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import irw
+from irw.operations.simulate_diff import (
+    _bw_nrd0,
+    _inverse_cdf_sample,
+    _r_density,
+    simu_diff,
+)
+
+TOY_POOL = pd.DataFrame(
+    {"dataset": "x", "difficulty": [-0.2, 0.1], "SE": [0.1, 0.2]}
+)
+
+
+def _ppoints(n):
+    a = 3 / 8 if n <= 10 else 0.5
+    return (np.arange(1, n + 1) - a) / (n + 1 - 2 * a)
+
+
+def _qnorm(p, mean, sd):
+    dist = NormalDist(mean, sd)
+    return np.array([dist.inv_cdf(v) for v in p])
+
+
+def _reference_input():
+    return np.concatenate([
+        _qnorm(_ppoints(500), -1.0, 0.3),
+        _qnorm(_ppoints(300), 1.2, 0.5),
+    ])
+
+
+# --- exact parity with R's density() and approxfun() ------------------------
+
+R_BW = 0.26800904187834196
+R_INDEX = [1, 2500, 5000, 7500, 10000]  # 1-based, as R printed them
+R_X = [-2.73109681748537, -1.1808811488978304, 0.36995485409090501,
+       1.9207908570796404, 3.4716268600683748]
+R_Y = [3.8541262244949825e-05, 0.56023144376577849, 0.092196926532126189,
+       0.11764834028534149, 2.3939687066481094e-05]
+R_CDF_1 = 2.3908585255690913e-08
+R_U = [0.001, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 0.999]
+R_INV = [-2.1803646992391514, -1.862266427184565, -1.4003464453779564,
+         -1.1022257421895365, -0.66203966103841383, 0.95533589894485227,
+         1.5530688981814784, 2.2955637845536856, 2.765564096656314]
+
+
+def test_bandwidth_matches_r_bw_nrd0():
+    assert _bw_nrd0(_reference_input()) == pytest.approx(R_BW, rel=1e-12)
+
+
+def test_density_grid_and_values_match_r():
+    grid, dens = _r_density(_reference_input())
+    assert grid.shape == dens.shape == (10000,)
+    idx = [i - 1 for i in R_INDEX]
+    np.testing.assert_allclose(grid[idx], R_X, rtol=0, atol=1e-12)
+    # Relative: the tails are around 1e-5, where an absolute tolerance would
+    # pass anything.
+    np.testing.assert_allclose(dens[idx], R_Y, rtol=1e-9)
+
+
+def test_inverse_cdf_matches_r_approxfun():
+    grid, dens = _r_density(_reference_input())
+    cdf = np.cumsum(dens) / dens.sum()
+    assert cdf[0] == pytest.approx(R_CDF_1, rel=1e-9)
+    np.testing.assert_allclose(np.interp(R_U, cdf, grid), R_INV, rtol=0, atol=1e-10)
+
+
+def test_bandwidth_fallbacks_follow_r():
+    # sd and IQR both zero: R falls back to abs(x[1]), then to 1.
+    assert _bw_nrd0(np.full(1000, 2.0)) == pytest.approx(0.9 * 2.0 * 1000 ** -0.2)
+    assert _bw_nrd0(np.zeros(1000)) == pytest.approx(0.9 * 1000 ** -0.2)
+
+
+class _FixedUniforms:
+    def __init__(self, values):
+        self.values = np.asarray(values, dtype=float)
+
+    def random(self, size):
+        assert size == self.values.size
+        return self.values
+
+
+def test_uniforms_below_the_first_cdf_value_are_not_nan():
+    # R's approxfun returns NA here; the port takes the grid's lowest point.
+    x = _reference_input()
+    grid, _ = _r_density(x)
+    out = _inverse_cdf_sample(x, 2, _FixedUniforms([0.0, 1e-12]))
+    assert np.all(np.isfinite(out))
+    np.testing.assert_allclose(out, grid[0])
+
+
+# --- shape ------------------------------------------------------------------
+
+def test_one_replication_returns_a_vector_like_r():
+    out = simu_diff(num_items=7, difficulty_pool=TOY_POOL, seed=1)
+    assert isinstance(out, np.ndarray)
+    assert out.shape == (7,)
+    assert np.all(np.isfinite(out))
+
+
+def test_several_replications_return_a_frame_like_r():
+    out = simu_diff(num_items=4, num_replications=3, difficulty_pool=TOY_POOL, seed=1)
+    assert isinstance(out, pd.DataFrame)
+    assert list(out.columns) == ["replication", "difficulty"]
+    assert list(out["replication"]) == [1] * 4 + [2] * 4 + [3] * 4
+    assert pd.api.types.is_integer_dtype(out["replication"])
+    assert np.all(np.isfinite(out["difficulty"]))
+
+
+def test_seed_reproduces_within_python():
+    a = simu_diff(num_items=20, num_replications=3, difficulty_pool=TOY_POOL, seed=7)
+    b = simu_diff(num_items=20, num_replications=3, difficulty_pool=TOY_POOL, seed=7)
+    c = simu_diff(num_items=20, num_replications=3, difficulty_pool=TOY_POOL, seed=8)
+    pd.testing.assert_frame_equal(a, b)
+    assert not a["difficulty"].equals(c["difficulty"])
+
+
+def test_exported_at_package_level():
+    assert irw.simu_diff is simu_diff
+    assert "simu_diff" in irw.__all__
+
+
+# --- distribution -----------------------------------------------------------
+
+def test_single_item_pool_recovers_its_normal_smoothed_by_the_kernel():
+    # One estimate at 1.5 with SE 0.5: the mixture is 1000 draws of N(1.5, 0.5)
+    # and the density adds the kernel's variance, bw ~ 0.9 * 0.5 * 1000^-0.2.
+    pool = pd.DataFrame({"dataset": "one", "difficulty": [1.5], "SE": [0.5]})
+    out = simu_diff(num_items=50_000, difficulty_pool=pool, seed=3)
+    bw = 0.9 * 0.5 * 1000 ** -0.2
+    expected_sd = np.sqrt(0.5 ** 2 + bw ** 2)
+    # The 1000-draw mixture itself moves the mean by ~0.016 (1 SE) and the sd
+    # by ~0.011; the 50k sample adds ~0.002. Tolerances are ~5 SE.
+    assert out.mean() == pytest.approx(1.5, abs=0.08)
+    assert out.std(ddof=1) == pytest.approx(expected_sd, abs=0.06)
+
+
+def test_each_replication_draws_from_one_dataset():
+    pool = pd.DataFrame({
+        "dataset": ["low"] * 3 + ["high"] * 3,
+        "difficulty": [-6.0, -5.5, -5.0, 5.0, 5.5, 6.0],
+        "SE": [0.1] * 6,
+    })
+    out = simu_diff(num_items=20, num_replications=400, difficulty_pool=pool, seed=11)
+    sides = out.groupby("replication")["difficulty"].agg(lambda d: set(np.sign(d)))
+    # No replication mixes the two datasets...
+    assert all(len(s) == 1 for s in sides)
+    # ...and the dataset is chosen uniformly: 400 Bernoulli(0.5) draws have an
+    # SE of 0.025 on the share, so 0.35-0.65 is six SEs either side.
+    share_high = np.mean([s == {1.0} for s in sides])
+    assert 0.35 < share_high < 0.65
+
+
+def test_zero_se_items_still_sample():
+    pool = pd.DataFrame({"dataset": "z", "difficulty": [0.0, 1.0], "SE": [0.0, 0.0]})
+    out = simu_diff(num_items=1000, difficulty_pool=pool, seed=1)
+    assert np.all(np.isfinite(out))
+    assert out.min() > -2 and out.max() < 3
+
+
+# --- what is refused --------------------------------------------------------
+
+@pytest.mark.parametrize("bad", [0, -1, 2.5, True, "3", None])
+def test_counts_must_be_positive_integers(bad):
+    with pytest.raises(ValueError, match="num_items"):
+        simu_diff(num_items=bad, difficulty_pool=TOY_POOL)
+    with pytest.raises(ValueError, match="num_replications"):
+        simu_diff(num_replications=bad, difficulty_pool=TOY_POOL)
+
+
+def test_pool_must_be_a_dataframe():
+    with pytest.raises(TypeError, match="DataFrame"):
+        simu_diff(difficulty_pool={"dataset": ["x"], "difficulty": [0], "SE": [1]})
+
+
+def test_pool_must_have_the_r_columns():
+    with pytest.raises(ValueError, match="missing: SE"):
+        simu_diff(difficulty_pool=TOY_POOL.drop(columns="SE"))
+
+
+def test_empty_pool_is_refused():
+    with pytest.raises(ValueError, match="no rows"):
+        simu_diff(difficulty_pool=TOY_POOL.iloc[0:0])
+
+
+@pytest.mark.parametrize("column, value", [
+    ("difficulty", np.nan), ("difficulty", np.inf), ("SE", np.nan), ("SE", -0.1),
+])
+def test_bad_values_are_refused_up_front(column, value):
+    pool = TOY_POOL.copy()
+    pool.loc[0, column] = value
+    with pytest.raises(ValueError, match=column):
+        simu_diff(difficulty_pool=pool)
+
+
+def test_irw_names_with_a_custom_pool_is_refused():
+    # R silently ignores irw_names here.
+    with pytest.raises(ValueError, match="cannot be combined"):
+        simu_diff(irw_names=["x"], difficulty_pool=TOY_POOL)
+
+
+def test_default_pool_explains_that_it_is_not_available_yet():
+    with pytest.raises(NotImplementedError, match="difficulty_pool"):
+        simu_diff()
