@@ -191,6 +191,33 @@ def test_zero_se_items_still_sample():
     assert out.min() > -2 and out.max() < 3
 
 
+# R's irw_simu_diff() on TOY_POOL (the pool in R's own examples), 200000 draws
+# per call, over set.seed(0:39) in R 4.4.1: mean and sd of the quantile.
+#
+#     r <- t(sapply(0:39, function(s) { set.seed(s); quantile(irw_simu_diff(
+#       num_items = 200000, difficulty_pool = toy), c(0.5, 0.95)) }))
+#     colMeans(r); apply(r, 2, sd)
+R_TOY_Q = [0.5, 0.95]
+R_TOY_MEAN = [-0.0956, 0.3633]
+R_TOY_SD = [0.0041, 0.0092]
+
+
+def test_draws_match_r_irw_simu_diff_in_distribution():
+    # Not R's numbers (different generators), R's distribution: the mean
+    # quantile over 10 Python seeds against the mean over R's 40. Each quantile
+    # moves mostly with the 2000-draw mixture, so its spread is about the same
+    # at 100k draws as at 200k. Tolerance is 4 SE of the difference, taking
+    # R's sd for both sides (Python's seed-to-seed sd is within ~20% of it).
+    n_py = 10
+    py = np.array([
+        np.quantile(simu_diff(num_items=100_000, difficulty_pool=TOY_POOL, seed=s), R_TOY_Q)
+        for s in range(n_py)
+    ])
+    sd = np.asarray(R_TOY_SD)
+    tol = 4 * np.sqrt(sd ** 2 / 40 + sd ** 2 / n_py)
+    np.testing.assert_array_less(np.abs(py.mean(axis=0) - R_TOY_MEAN), tol)
+
+
 # --- what is refused --------------------------------------------------------
 
 @pytest.mark.parametrize("bad", [0, -1, 2.5, True, "3", None])
