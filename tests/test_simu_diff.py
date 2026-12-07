@@ -23,7 +23,7 @@ Port of `irw_simu_diff()` (issue #25). Two kinds of check, as in
   so they are checked against what the method implies, with tolerances well
   outside Monte Carlo error at the sample sizes used.
 
-No network: every test passes its own difficulty pool.
+No network: tests pass their own pool, or mock the download of the default one.
 """
 
 from statistics import NormalDist
@@ -259,6 +259,78 @@ def test_irw_names_with_a_custom_pool_is_refused():
         simu_diff(irw_names=["x"], difficulty_pool=TOY_POOL)
 
 
-def test_default_pool_explains_that_it_is_not_available_yet():
-    with pytest.raises(NotImplementedError, match="difficulty_pool"):
+# --- the default pool (R's diff_long), downloaded once per session ----------
+
+import io  # noqa: E402
+import urllib.error  # noqa: E402
+
+import irw.operations.simulate_diff as mod  # noqa: E402
+
+DIFF_LONG = pd.DataFrame({
+    "dataset": ["a"] * 3 + ["b"] * 2,
+    "item": ["1", "2", "3", "1", "2"],
+    "difficulty": [-1.0, 0.0, 1.0, 2.0, 2.5],
+    "SE": [0.1, 0.1, 0.1, 0.2, 0.2],
+})
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.fixture
+def no_cache(monkeypatch):
+    monkeypatch.setattr(mod, "_DIFF_LONG", None)
+
+
+def test_default_pool_is_downloaded_once_and_cached(monkeypatch, no_cache):
+    calls = []
+
+    def fake_urlopen(url, timeout):
+        calls.append(url)
+        return _Response(DIFF_LONG.to_csv(index=False).encode())
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+    out = simu_diff(num_items=5, seed=1)
+    simu_diff(num_items=5, seed=2)
+    assert out.shape == (5,)
+    assert calls == [mod.DIFF_LONG_URL]
+    # Item labels stay strings, as in R, even when they look like numbers.
+    assert mod.load_diff_long()["item"].tolist() == DIFF_LONG["item"].tolist()
+
+
+def test_irw_names_restricts_the_default_pool(monkeypatch):
+    monkeypatch.setattr(mod, "_DIFF_LONG", DIFF_LONG)
+    out = simu_diff(num_items=200, num_replications=20, irw_names="b", seed=1)
+    # Dataset b sits at 2.0-2.5; dataset a would put mass near -1.
+    assert out["difficulty"].min() > 0.5
+
+
+def test_unknown_irw_names_are_refused_even_alongside_known_ones(monkeypatch):
+    # R only errors when none match; one typo would quietly shrink the pool.
+    monkeypatch.setattr(mod, "_DIFF_LONG", DIFF_LONG)
+    with pytest.raises(ValueError, match="Not in the IRW difficulty pool: typo"):
+        simu_diff(irw_names=["a", "typo"])
+
+
+def test_download_failure_points_at_difficulty_pool(monkeypatch, no_cache):
+    def fail(url, timeout):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fail)
+    with pytest.raises(RuntimeError, match="difficulty_pool="):
+        simu_diff()
+
+
+def test_a_pool_file_with_moved_columns_is_refused(monkeypatch, no_cache):
+    renamed = DIFF_LONG.rename(columns={"SE": "se"})
+    monkeypatch.setattr(
+        mod.urllib.request, "urlopen",
+        lambda url, timeout: _Response(renamed.to_csv(index=False).encode()),
+    )
+    with pytest.raises(RuntimeError, match="expected columns"):
         simu_diff()

@@ -14,6 +14,10 @@ it to the same numbers. `tests/test_simu_diff.py` checks that against values
 R 4.4 printed. The random draws themselves follow `simdata()`'s promise: the
 same *distribution* as R, not the same numbers (see `simulate.py`).
 
+The default pool is R's built-in `diff_long`. A pip package has no `data()`,
+so it is fetched as CSV from the `irw` repository once per session, the way
+`operations/version.py` fetches the version manifest (`load_diff_long()`).
+
 Deliberate divergences from R, all of which narrow what is accepted or remove
 an R failure mode:
 
@@ -35,6 +39,9 @@ an R failure mode:
 
 from __future__ import annotations
 
+import io
+import urllib.error
+import urllib.request
 from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -42,6 +49,20 @@ import pandas as pd
 
 #: Columns a difficulty pool must have, as in R.
 POOL_COLUMNS = ("dataset", "difficulty", "SE")
+
+#: R's `diff_long`, as CSV in the `irw` repository. As with the version
+#: manifest, the path is ``metadata/``: that repository's root is the directory
+#: that appears as ``src/`` in a local working copy.
+DIFF_LONG_URL = (
+    "https://raw.githubusercontent.com/ben-domingue/irw/main/"
+    "metadata/diff_long.csv"
+)
+
+#: `diff_long`'s columns, in R's order.
+DIFF_LONG_COLUMNS = ("dataset", "item", "difficulty", "SE")
+
+#: Session cache. One download per process.
+_DIFF_LONG: Optional[pd.DataFrame] = None
 
 #: Draws placed around each difficulty estimate (R: ``rnorm(1000, ...)``).
 DRAWS_PER_ITEM = 1000
@@ -169,19 +190,41 @@ def _check_pool(pool: object) -> pd.DataFrame:
     return out
 
 
-def _default_pool() -> pd.DataFrame:
-    """The IRW difficulty pool, R's built-in `diff_long` dataset.
+def load_diff_long(refresh: bool = False) -> pd.DataFrame:
+    """The IRW difficulty pool: R's built-in `diff_long` dataset.
 
-    Python has no copy of it yet: where it should live is the open half of
-    issue #25. Until that is settled, say so rather than guess.
+    Downloaded once per session from the `irw` repository rather than shipped
+    in the wheel -- the route issue #25 leans towards, with
+    `operations/version.py` as the precedent. R bundles it as
+    `Rpkg/data/diff_long.rda`; this reads the same table as CSV.
     """
-    raise NotImplementedError(
-        "The built-in IRW difficulty pool (R's `diff_long`) is not yet "
-        "available from Python -- see "
-        "https://github.com/itemresponsewarehouse/Python-pkg/issues/25. "
-        "Pass your own pool as difficulty_pool= (columns dataset, "
-        "difficulty, SE)."
-    )
+    global _DIFF_LONG
+    if _DIFF_LONG is not None and not refresh:
+        return _DIFF_LONG
+
+    try:
+        with urllib.request.urlopen(DIFF_LONG_URL, timeout=30) as response:
+            body = response.read().decode("utf-8")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(
+            f"Could not download the IRW difficulty pool from\n  {DIFF_LONG_URL}\n"
+            f"({exc}). Check your internet connection, or pass your own pool "
+            "as difficulty_pool= (columns dataset, difficulty, SE)."
+        ) from exc
+
+    frame = pd.read_csv(io.StringIO(body), dtype={"dataset": str, "item": str})
+    found = tuple(frame.columns)
+    if found[:len(DIFF_LONG_COLUMNS)] != DIFF_LONG_COLUMNS:
+        # Written by one repository and read by an installed package, so the
+        # two can drift; a guessed column mapping would be worse than an error.
+        raise RuntimeError(
+            "The IRW difficulty pool does not have the expected columns. "
+            "This package may be out of date; please report it at "
+            "https://github.com/itemresponsewarehouse/Python-pkg/issues\n"
+            f"  expected: {list(DIFF_LONG_COLUMNS)}\n  found:    {list(found)}"
+        )
+    _DIFF_LONG = frame
+    return frame
 
 
 def simu_diff(
@@ -211,7 +254,8 @@ def simu_diff(
         pool. Cannot be combined with ``difficulty_pool``.
     difficulty_pool : pandas.DataFrame, optional
         Your own pool, with columns ``dataset``, ``difficulty`` and ``SE``.
-        Replaces the IRW pool.
+        Replaces the IRW pool. Without it, the IRW pool (R's ``diff_long``,
+        see ``load_diff_long()``) is downloaded once per session.
     seed : int, optional
         Reproducible within Python. Same distribution as R, not the same
         numbers; see the module docstring.
@@ -253,7 +297,7 @@ def simu_diff(
             )
         pool = _check_pool(difficulty_pool)
     else:
-        pool = _check_pool(_default_pool())
+        pool = _check_pool(load_diff_long())
         if irw_names is not None:
             names = [irw_names] if isinstance(irw_names, str) else list(irw_names)
             unknown = sorted(set(names) - set(pool["dataset"]))
